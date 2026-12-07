@@ -1,0 +1,694 @@
+name: build-oneplus13-los-sukisu-susfs
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_kpm:
+        description: "Enable SukiSU KPM; retry once without KPM if compilation fails"
+        required: true
+        type: boolean
+        default: true
+      enable_selinux_permissive_lock:
+        description: "Optional: block runtime switch back to SELinux enforcing (reduces security; default off)"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oneplus13-los-sukisu-susfs-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
+    env:
+      # OnePlus 13 / LineageOS source selection
+      DEVICE_CODENAME: dodge
+      KERNEL_BRANCH: lineage-24.0
+      KERNEL_REPO: https://github.com/LineageOS/android_kernel_oneplus_sm8750.git
+      MODULES_REPO: https://github.com/LineageOS/android_kernel_oneplus_sm8750-modules.git
+      DEVICETREE_REPO: https://github.com/LineageOS/android_kernel_oneplus_sm8750-devicetrees.git
+
+      # These branches are intentionally kept from the known-working Hummer workflow.
+      SUSFS_BRANCH: gki-android15-6.6
+      SUKISU_BRANCH: builtin-new
+      SUKISU_REPO: https://github.com/SukiSU-Ultra/SukiSU-Ultra.git
+
+      # The LOS SM8750 lineage-24.0 kernel build config pins clang-r510928.
+      CLANG_VERSION: r510928
+      CLANG_ARCHIVE_COMMIT: 40d5fd67f090007619745ee837c3b9b8e88f2897
+
+    steps:
+      # ============================================================
+      # 1. Checkout workflow repository and install host dependencies
+      # ============================================================
+      - name: Checkout build configuration
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison flex \
+            build-essential \
+            cpio rsync kmod \
+            curl git git-lfs \
+            zip unzip xz-utils \
+            python3 \
+            libssl-dev libelf-dev libdw-dev \
+            libncurses-dev libxml2 \
+            dwarves pahole \
+            lz4 zstd \
+            device-tree-compiler
+          git lfs install
+
+      # ============================================================
+      # 2. Fetch the exact Clang version selected by the LOS kernel
+      # ============================================================
+      - name: Fetch Android Clang r510928
+        run: |
+          set -euxo pipefail
+          CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/${CLANG_ARCHIVE_COMMIT}/clang-${CLANG_VERSION}.tar.gz"
+          mkdir -p "$HOME/llvm"
+          curl -fL \
+            --retry 10 \
+            --retry-delay 5 \
+            --retry-all-errors \
+            -C - \
+            -o "/tmp/clang-${CLANG_VERSION}.tar.gz" \
+            "$CLANG_URL"
+          tar -tzf "/tmp/clang-${CLANG_VERSION}.tar.gz" >/dev/null
+          tar -xzf "/tmp/clang-${CLANG_VERSION}.tar.gz" \
+            --no-same-owner \
+            -C "$HOME/llvm"
+          echo "$HOME/llvm/bin" >> "$GITHUB_PATH"
+          "$HOME/llvm/bin/clang" --version
+          "$HOME/llvm/bin/ld.lld" --version
+          ldd "$HOME/llvm/bin/ld.lld" | tee /tmp/ld-lld-deps.txt
+          if grep -q 'not found' /tmp/ld-lld-deps.txt; then
+            echo "FATAL: ld.lld has unresolved shared-library dependencies" >&2
+            exit 1
+          fi
+
+      # ============================================================
+      # 3. Fetch the LOS kernel, external modules and device trees
+      # ============================================================
+      - name: Fetch LineageOS SM8750 sources
+        run: |
+          set -euxo pipefail
+          mkdir -p ws
+
+          # Fail early if any required LineageOS repository lacks the branch.
+          git ls-remote --exit-code --heads "$KERNEL_REPO" "refs/heads/$KERNEL_BRANCH"
+          git ls-remote --exit-code --heads "$MODULES_REPO" "refs/heads/$KERNEL_BRANCH"
+          git ls-remote --exit-code --heads "$DEVICETREE_REPO" "refs/heads/$KERNEL_BRANCH"
+
+          git clone --depth=1 --single-branch -b "$KERNEL_BRANCH" \
+            "$KERNEL_REPO" ws/common
+          git clone --depth=1 --single-branch -b "$KERNEL_BRANCH" \
+            "$MODULES_REPO" ws/sm8750-modules
+          git clone --depth=1 --single-branch -b "$KERNEL_BRANCH" \
+            "$DEVICETREE_REPO" ws/sm8750-devicetrees
+
+          echo "=== Source commits ==="
+          for repo in common sm8750-modules sm8750-devicetrees; do
+            echo "--- $repo ---"
+            git -C "ws/$repo" rev-parse HEAD
+            git -C "ws/$repo" log -1 --format='%ci %s'
+          done
+
+          echo "=== Kernel version ==="
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' ws/common/Makefile
+          git -C ws/common branch --show-current
+
+          echo "=== LOS kernel toolchain pin ==="
+          grep -n 'CLANG_VERSION' ws/common/build.config.constants
+          grep -n 'BRANCH=' ws/common/build.config.common
+
+          test "$(grep -E '^CLANG_VERSION=' ws/common/build.config.constants | cut -d= -f2)" = "$CLANG_VERSION"
+
+          # The LOS kernel tree keeps its vendor DT sources in a sibling repository.
+          # Recreate the relative link if the shallow checkout left it dangling.
+          DT_LINK="ws/common/arch/arm64/boot/dts/vendor"
+          if [ -L "$DT_LINK" ]; then
+            rm "$DT_LINK"
+          elif [ -e "$DT_LINK" ]; then
+            echo "FATAL: $DT_LINK exists but is not a symlink; inspect the tree before replacing it" >&2
+            exit 1
+          fi
+          ln -s ../../../../../sm8750-devicetrees "$DT_LINK"
+          test -e "$DT_LINK"
+          readlink -f "$DT_LINK"
+
+      # ============================================================
+      # 4. Integrate SUSFS for Android 15 / Linux 6.6
+      # ============================================================
+      - name: Integrate SUSFS
+        working-directory: ${{ github.workspace }}/ws/common
+        run: |
+          set -euxo pipefail
+
+          git clone --depth=1 --single-branch -b "$SUSFS_BRANCH" \
+            https://gitlab.com/simonpunk/susfs4ksu.git ../susfs
+
+          echo "=== SUSFS version and commit ==="
+          grep -m1 'SUSFS_VERSION' ../susfs/kernel_patches/include/linux/susfs.h
+          git -C ../susfs rev-parse HEAD
+
+          cp ../susfs/kernel_patches/fs/susfs.c fs/
+          cp ../susfs/kernel_patches/include/linux/susfs.h include/linux/
+          cp ../susfs/kernel_patches/include/linux/susfs_def.h include/linux/
+          test -s fs/susfs.c
+          test -s include/linux/susfs.h
+          test -s include/linux/susfs_def.h
+
+          patch --batch -p1 --forward \
+            < ../susfs/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch
+
+          if find . -name '*.rej' -print -quit | grep -q .; then
+            echo "FATAL: SUSFS patch produced rejected hunks" >&2
+            find . -name '*.rej' -exec sh -c 'echo "--- $1"; cat "$1"' _ {} \;
+            exit 1
+          fi
+
+          grep -q 'obj-$(CONFIG_KSU_SUSFS) += susfs.o' fs/Makefile
+          grep -q 'susfs_is_avc_log_spoofing_enabled' security/selinux/avc.c
+          grep -q 'susfs_ksu_sid' security/selinux/avc.c
+          grep -q 'susfs_priv_app_sid' security/selinux/avc.c
+          grep -q 'susfs_set_avc_log_spoofing' fs/susfs.c
+          echo "SUSFS source integration passed"
+
+      # ============================================================
+      # 5. Integrate SukiSU Ultra builtin-new (same implementation as Hummer)
+      # ============================================================
+      - name: Integrate SukiSU Ultra builtin-new
+        working-directory: ${{ github.workspace }}/ws/common
+        run: |
+          set -euxo pipefail
+
+          git ls-remote --exit-code --heads "$SUKISU_REPO" "refs/heads/$SUKISU_BRANCH"
+          test ! -e KernelSU
+          git clone --depth=1 --single-branch -b "$SUKISU_BRANCH" \
+            "$SUKISU_REPO" KernelSU
+
+          ACTUAL_BRANCH=$(git -C KernelSU branch --show-current)
+          ACTUAL_COMMIT=$(git -C KernelSU rev-parse HEAD)
+          echo "SukiSU branch: $ACTUAL_BRANCH"
+          echo "SukiSU commit: $ACTUAL_COMMIT"
+          test "$ACTUAL_BRANCH" = "$SUKISU_BRANCH"
+
+          grep -q '^config KSU_SUSFS$' KernelSU/kernel/Kconfig
+          grep -q '^config KSU_SUSFS_INLINE_HOOK$' KernelSU/kernel/Kconfig
+          grep -q '^config KPM$' KernelSU/kernel/Kconfig
+
+          test -d drivers
+          test -f drivers/Makefile
+          test -f drivers/Kconfig
+          test ! -e drivers/kernelsu
+          test ! -L drivers/kernelsu
+          ln -s ../KernelSU/kernel drivers/kernelsu
+
+          if ! grep -Fq 'obj-$(CONFIG_KSU) += kernelsu/' drivers/Makefile; then
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          fi
+
+          if ! grep -Fq 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path('drivers/Kconfig')
+          data = p.read_text()
+          pos = data.rfind('endmenu')
+          if pos < 0:
+              raise SystemExit('FATAL: drivers/Kconfig endmenu missing')
+          entry = 'source "drivers/kernelsu/Kconfig"\n\n'
+          p.write_text(data[:pos] + entry + data[pos:])
+          PY
+          fi
+
+          test -f drivers/kernelsu/Kconfig
+          test -f drivers/kernelsu/Makefile
+          test -f drivers/kernelsu/ksu.c
+          grep -F 'obj-$(CONFIG_KSU) += kernelsu/' drivers/Makefile
+          grep -F 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          echo "SukiSU integration passed"
+
+      # ============================================================
+      # 6. Verify SukiSU SELinux and SUSFS AVC integration
+      # ============================================================
+      - name: Verify SukiSU SELinux implementation
+        working-directory: ${{ github.workspace }}/ws/common
+        run: |
+          set -euxo pipefail
+          FILE=KernelSU/kernel/selinux/rules.c
+          test -s "$FILE"
+          grep -n 'pol->latest_granting = old_pol->latest_granting + 1' "$FILE"
+          grep -n 'susfs_set_batch_sid' "$FILE"
+          if grep -n 'seqno0' "$FILE"; then
+            echo "FATAL: stale seqno0 reference" >&2
+            exit 1
+          fi
+
+      - name: Verify native SUSFS AVC spoofing
+        working-directory: ${{ github.workspace }}/ws/common
+        run: |
+          set -euxo pipefail
+          test -s security/selinux/avc.c
+          test -s fs/susfs.c
+          test -s include/linux/susfs.h
+          test -s KernelSU/kernel/selinux/rules.c
+          grep -q 'susfs_is_avc_log_spoofing_enabled' security/selinux/avc.c
+          grep -q 'susfs_ksu_sid' security/selinux/avc.c
+          grep -q 'susfs_priv_app_sid' security/selinux/avc.c
+          grep -q 'DEFINE_STATIC_KEY_FALSE(susfs_is_avc_log_spoofing_enabled)' fs/susfs.c
+          grep -q 'susfs_set_avc_log_spoofing' fs/susfs.c
+          grep -q 'susfs_set_avc_log_spoofing' include/linux/susfs.h
+          grep -q 'susfs_set_batch_sid' KernelSU/kernel/selinux/rules.c
+          grep -R -q 'susfs_set_avc_log_spoofing' KernelSU/kernel
+          echo "Native AVC source integration verified"
+
+      # ============================================================
+      # 7. Optional SELinux permissive lock from the original workflow
+      # ============================================================
+      - name: Optional SELinux permissive lock
+        if: ${{ inputs.enable_selinux_permissive_lock }}
+        working-directory: ${{ github.workspace }}/ws/common
+        run: |
+          set -euxo pipefail
+          FILE=security/selinux/selinuxfs.c
+          test -s "$FILE"
+          test "$(grep -c 'new_value = !!scan_value;' "$FILE")" = "1"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('security/selinux/selinuxfs.c')
+          s = p.read_text()
+          anchor = '\tnew_value = !!scan_value;\n'
+          if s.count(anchor) != 1:
+              raise SystemExit(f'FATAL: anchor count = {s.count(anchor)}')
+          if 'runtime switch to enforcing blocked' not in s:
+              inject = anchor + (
+                  '\n\t/* Local option: block runtime switch to enforcing. */\n'
+                  '\tif (new_value) {\n'
+                  '\t\tpr_info("SELinux: runtime switch to enforcing blocked\\n");\n'
+                  '\t\tlength = count;\n'
+                  '\t\tgoto out;\n'
+                  '\t}\n'
+              )
+              s = s.replace(anchor, inject, 1)
+          p.write_text(s)
+          PY
+          grep -q 'runtime switch to enforcing blocked' "$FILE"
+
+      # ============================================================
+      # 8. Configure from LineageOS device defconfig + config fragments
+      # ============================================================
+      - name: Configure OnePlus 13 LOS kernel
+        working-directory: ${{ github.workspace }}/ws/common
+        env:
+          ENABLE_KPM: ${{ inputs.enable_kpm }}
+        run: |
+          set -euxo pipefail
+          export PATH="$HOME/llvm/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+          export CC=clang
+          export LD=ld.lld
+
+          # Start from the actual LOS SM8750 base configuration.
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
+
+          test -s arch/arm64/configs/vendor/sun_perf.config
+          test -s arch/arm64/configs/vendor/oplus/sun_perf.config
+          scripts/kconfig/merge_config.sh -m .config \
+            arch/arm64/configs/vendor/sun_perf.config \
+            arch/arm64/configs/vendor/oplus/sun_perf.config
+
+          # Keep a clean copy of the LOS baseline for the final config diff.
+          cp .config "$GITHUB_WORKSPACE/lineage-device-base.config"
+
+          # Remove any KSU/KPM entries inherited from config fragments before
+          # applying the selected SukiSU branch's Kconfig options.
+          sed -i -E \
+            '/^(CONFIG_(KSU|KPM)(_[A-Z0-9_]+)?=|# CONFIG_(KSU|KPM)(_[A-Z0-9_]+)? is not set)/d' \
+            .config
+
+          # Drop explicit disabled lines only for values enabled below.
+          for key in DEVTMPFS SECURITY_SELINUX_DEVELOP SECURITY_SELINUX_BOOTPARAM; do
+            sed -i "/^# CONFIG_${key} is not set$/d" .config
+          done
+
+          cat >> .config <<'CFG_BASE_EOF'
+          # Hummer baseline additions, applied on top of LOS dodge config
+          CONFIG_64BIT=y
+          CONFIG_ARM64=y
+          CONFIG_SECURITY=y
+          CONFIG_SECURITY_SELINUX=y
+          CONFIG_SECURITY_SELINUX_DEVELOP=y
+          CONFIG_SECURITY_SELINUX_BOOTPARAM=y
+          CONFIG_EXT4_FS=y
+          CONFIG_DEBUG_KERNEL=y
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          CONFIG_DEVTMPFS=y
+          CFG_BASE_EOF
+
+          cat >> .config <<'CFG_KSU_EOF'
+          # SukiSU Ultra builtin-new
+          CONFIG_KSU=y
+          CONFIG_KSU_LSM_SECURITY_HOOKS=y
+          CONFIG_KSU_FEATURE_SULOG=y
+          CONFIG_KSU_FEATURE_ADBROOT=y
+          CONFIG_KSU_ENABLE_FULL_UID_CHECKS=y
+          # SUSFS
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_INLINE_HOOK=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+          CFG_KSU_EOF
+
+          if [ "$ENABLE_KPM" = "true" ]; then
+            echo 'CONFIG_KPM=y' >> .config
+          else
+            echo '# CONFIG_KPM is not set' >> .config
+          fi
+
+          # Prevent automatic -g<commit> suffixes from changing kernelrelease.
+          sed -i \
+            -e 's/^CONFIG_LOCALVERSION_AUTO=y/# CONFIG_LOCALVERSION_AUTO is not set/' \
+            .config
+
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+
+          echo '=== Kernel release ==='
+          make -s ARCH=arm64 LLVM=1 LLVM_IAS=1 kernelrelease
+
+          echo '=== Verify required LOS and SukiSU configuration ==='
+          for key in \
+            64BIT ARM64 ARCH_SUN OPLUS_SYSTEM_KERNEL_QCOM \
+            SECURITY SECURITY_SELINUX EXT4_FS \
+            DEBUG_KERNEL KALLSYMS KALLSYMS_ALL DEVTMPFS \
+            KSU KSU_LSM_SECURITY_HOOKS \
+            KSU_SUSFS KSU_SUSFS_INLINE_HOOK \
+            KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT \
+            KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SPOOF_UNAME \
+            KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP \
+            KSU_SUSFS_PRIORITY_UID_FILTER; do
+            if ! grep -qx "CONFIG_${key}=y" .config; then
+              echo "FATAL: CONFIG_${key} did not survive olddefconfig" >&2
+              grep -E "^CONFIG_${key}=|^# CONFIG_${key} is not set" .config || true
+              exit 1
+            fi
+          done
+
+          if [ "$ENABLE_KPM" = "true" ]; then
+            grep -qx 'CONFIG_KPM=y' .config
+          else
+            ! grep -qx 'CONFIG_KPM=y' .config
+          fi
+
+          echo '=== Verify branch-optional SukiSU options ==='
+          for key in KSU_FEATURE_SULOG KSU_FEATURE_ADBROOT KSU_ENABLE_FULL_UID_CHECKS; do
+            if grep -qE "^config[[:space:]]+${key}[[:space:]]*$" KernelSU/kernel/Kconfig; then
+              grep -qx "CONFIG_${key}=y" .config || {
+                echo "WARN: CONFIG_${key} declared but not enabled";
+              }
+            else
+              echo "SKIP: ${key} is not declared by this SukiSU branch"
+            fi
+          done
+
+          echo '=== Device configuration snapshot ==='
+          grep -E '^CONFIG_(OPLUS_SYSTEM_KERNEL_QCOM|KSU|KPM|KSU_SUSFS|KSU_SUSFS_INLINE_HOOK|DEVTMPFS|SECURITY_SELINUX|KALLSYMS_ALL)=' .config || true
+
+          echo '=== Config changes from LOS baseline ==='
+          diff <(sort "$GITHUB_WORKSPACE/lineage-device-base.config") <(sort .config) \
+            | grep -E '^[<>]' \
+            | grep -E 'CONFIG_(KSU|KPM|SUSFS|DEVTMPFS|SELINUX|DEBUG_KERNEL|KALLSYMS)' \
+            || true
+
+      # ============================================================
+      # 9. Verify kernel version and target configuration
+      # ============================================================
+      - name: Check kernel compatibility
+        working-directory: ${{ github.workspace }}/ws/common
+        run: |
+          set -euxo pipefail
+          export PATH="$HOME/llvm/bin:$PATH"
+          export ARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+
+          VERSION=$(make -s kernelversion)
+          echo "Kernel version: $VERSION"
+          case "$VERSION" in
+            6.6.*) echo 'OK: Linux 6.6 kernel family' ;;
+            *) echo "FATAL: expected Linux 6.6, got $VERSION" >&2; exit 1 ;;
+          esac
+
+          echo '=== Kernel commit ==='
+          git log -1 --format='%H%n%ci%n%s'
+
+          echo '=== OnePlus 13 fragments ==='
+          grep -E '^(CONFIG_ARCH_SUN|CONFIG_OPLUS_SYSTEM_KERNEL_QCOM)=' .config || true
+
+          echo '=== Required KSU/SUSFS ==='
+          grep -E '^CONFIG_(KSU|KPM|KSU_SUSFS|KSU_SUSFS_INLINE_HOOK|KALLSYMS_ALL)=' .config
+
+      # ============================================================
+      # 10. Install UAPI headers
+      # ============================================================
+      - name: Install headers
+        working-directory: ${{ github.workspace }}/ws/common
+        run: |
+          set -euxo pipefail
+          export PATH="$HOME/llvm/bin:$PATH"
+          export ARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 headers_install
+          test -f usr/include/linux/unistd.h
+
+      # ============================================================
+      # 11. Build Image; retry without KPM if requested build fails
+      # ============================================================
+      - name: Build kernel Image
+        working-directory: ${{ github.workspace }}/ws/common
+        env:
+          ENABLE_KPM: ${{ inputs.enable_kpm }}
+        run: |
+          set -uo pipefail
+          export PATH="$HOME/llvm/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+          export CC=clang
+          export LD=ld.lld
+
+          JOBS=$(nproc)
+          echo "Build jobs: $JOBS"
+          echo "KPM requested: $ENABLE_KPM"
+
+          if make -j"$JOBS" ARCH=arm64 LLVM=1 LLVM_IAS=1 CONFIG_OPLUS_DEVICE_DTBS=y Image; then
+            echo 'KERNEL_BUILD=SUCCESS' >> "$GITHUB_ENV"
+            if grep -qx 'CONFIG_KPM=y' .config; then
+              echo 'KPM_STATUS=ENABLED' >> "$GITHUB_ENV"
+            else
+              echo 'KPM_STATUS=DISABLED_BY_REQUEST' >> "$GITHUB_ENV"
+            fi
+          else
+            echo 'Initial kernel build failed'
+            if [ "$ENABLE_KPM" != 'true' ]; then
+              echo 'FATAL: build failed with KPM disabled' >&2
+              exit 1
+            fi
+
+            echo 'Retrying without KPM'
+            sed -i \
+              -e '/^CONFIG_KPM=/d' \
+              -e '/^# CONFIG_KPM is not set$/d' \
+              .config
+            echo '# CONFIG_KPM is not set' >> .config
+            make ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+            if grep -qx 'CONFIG_KPM=y' .config; then
+              echo 'FATAL: could not disable KPM' >&2
+              exit 1
+            fi
+            make clean
+            if ! make -j"$JOBS" ARCH=arm64 LLVM=1 LLVM_IAS=1 CONFIG_OPLUS_DEVICE_DTBS=y Image; then
+              echo 'FATAL: kernel build failed without KPM' >&2
+              exit 1
+            fi
+            echo 'KERNEL_BUILD=SUCCESS' >> "$GITHUB_ENV"
+            echo 'KPM_STATUS=DISABLED_FALLBACK' >> "$GITHUB_ENV"
+          fi
+
+          test -s arch/arm64/boot/Image
+          test -s vmlinux
+          ls -lh arch/arm64/boot/Image
+
+      # ============================================================
+      # 12. Verify built features and symbols
+      # ============================================================
+      - name: Verify kernel features
+        working-directory: ${{ github.workspace }}/ws/common
+        run: |
+          set -euxo pipefail
+          export PATH="$HOME/llvm/bin:$PATH"
+          export ARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+
+          IMG=arch/arm64/boot/Image
+          test -s "$IMG"
+          test -s vmlinux
+          test -s fs/susfs.o
+
+          echo '=== Kernel release ==='
+          make -s kernelrelease
+
+          echo '=== SukiSU objects ==='
+          find drivers/kernelsu -type f \
+            \( -name '*.o' -o -name 'built-in.a' \) -size +0c -print
+
+          echo '=== Native AVC source symbols ==='
+          grep -q 'susfs_is_avc_log_spoofing_enabled' security/selinux/avc.c
+          grep -q 'susfs_set_avc_log_spoofing' fs/susfs.c
+          grep -q 'susfs_set_batch_sid' KernelSU/kernel/selinux/rules.c
+
+          echo '=== Compiled symbols ==='
+          llvm-nm -a vmlinux | grep -E \
+            'susfs_set_avc_log_spoofing|susfs_is_avc_log_spoofing_enabled|susfs_ksu_sid|susfs_priv_app_sid'
+
+          echo '=== Kernel image ==='
+          file "$IMG"
+          ls -lh "$IMG"
+          sha256sum "$IMG"
+
+      # ============================================================
+      # 13. Generate build provenance
+      # ============================================================
+      - name: Generate build information
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euxo pipefail
+          export PATH="$HOME/llvm/bin:$PATH"
+          export ARCH=arm64
+          export LLVM=1
+          {
+            echo 'Device: OnePlus 13 / dodge / SM8750'
+            echo 'ROM kernel source: LineageOS lineage-24.0'
+            echo 'Kernel family: android15-6.6'
+            echo "Kernel branch: $KERNEL_BRANCH"
+            echo "Kernel commit: $(git -C ws/common rev-parse HEAD)"
+            echo "Kernel release: $(make -s -C ws/common kernelrelease)"
+            echo "Modules commit: $(git -C ws/sm8750-modules rev-parse HEAD)"
+            echo "DeviceTrees commit: $(git -C ws/sm8750-devicetrees rev-parse HEAD)"
+            echo "SukiSU branch: $SUKISU_BRANCH"
+            echo "SukiSU commit: $(git -C ws/common/KernelSU rev-parse HEAD)"
+            echo "SUSFS branch: $SUSFS_BRANCH"
+            echo "SUSFS commit: $(git -C ws/susfs rev-parse HEAD)"
+            grep -m1 'SUSFS_VERSION' ws/common/include/linux/susfs.h
+            echo "Clang: $CLANG_VERSION"
+            echo "KPM status: $KPM_STATUS"
+            echo "Build: $KERNEL_BUILD"
+            echo "SELinux permissive lock: ${{ inputs.enable_selinux_permissive_lock }}"
+            echo "Date UTC: $(date -u)"
+            echo
+            echo '=== Kernel configuration ==='
+            grep -E '^CONFIG_(KSU|KPM|KSU_SUSFS|KSU_SUSFS_.*|KALLSYMS_ALL|DEVTMPFS)=' ws/common/.config || true
+            echo
+            echo '=== Image SHA256 ==='
+            sha256sum ws/common/arch/arm64/boot/Image
+          } > BUILD-INFO.txt
+          cat BUILD-INFO.txt
+
+      # ============================================================
+      # 14. Package OnePlus 13 AnyKernel3 ZIP
+      # ============================================================
+      - name: Package AnyKernel3 for dodge
+        run: |
+          set -euxo pipefail
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          cp ws/common/arch/arm64/boot/Image ak3/Image
+
+          # Replace the upstream example anykernel.sh with a minimal boot-only
+          # installer for OnePlus 13. This avoids retaining example-device
+          # (tuna) ramdisk edits from the upstream template.
+          cat > ak3/anykernel.sh <<'AK3_EOF'
+          ### AnyKernel3 Ramdisk Mod Script - OnePlus 13 (dodge)
+          properties() { '
+          kernel.string=OnePlus 13 LOS SukiSU Ultra + SUSFS
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=dodge
+          device.name2=CPH2649
+          device.name3=CPH2653
+          device.name4=CPH2655
+          device.name5=PJZ110
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=1;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+          dump_boot;
+          write_boot;
+          AK3_EOF
+
+          test -s ak3/Image
+          grep -q 'device.name1=dodge' ak3/anykernel.sh
+          grep -q 'device.name5=PJZ110' ak3/anykernel.sh
+          grep -q '^BLOCK=boot;' ak3/anykernel.sh
+          grep -q '^IS_SLOT_DEVICE=1;' ak3/anykernel.sh
+
+          rm -rf ak3/.git
+          ZIP_NAME="AK3-dodge-LineageOS24-SukiSU-builtin-new-SUSFS-${GITHUB_RUN_NUMBER}.zip"
+          (cd ak3 && zip -r9 "$GITHUB_WORKSPACE/$ZIP_NAME" .)
+          ls -lh "$ZIP_NAME"
+          echo "AK3_ZIP=$ZIP_NAME" >> "$GITHUB_ENV"
+
+      # ============================================================
+      # 15. Upload artifacts
+      # ============================================================
+      - name: Upload OnePlus 13 kernel artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: OnePlus13-dodge-LineageOS24-SukiSU-SUSFS
+          path: |
+            AK3-dodge-LineageOS24-SukiSU-builtin-new-SUSFS-*.zip
+            BUILD-INFO.txt
+            ws/common/arch/arm64/boot/Image
+            ws/common/vmlinux
+            ws/common/.config
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 14
