@@ -1,0 +1,1160 @@
+name: build-oneplus13-los-sukisu-susfs
+
+on:
+  workflow_dispatch:
+    inputs:
+      los_build_date:
+        description: "Official LineageOS 24 dodge build date (YYYY-MM-DD, empty = latest nightly)"
+        required: false
+        type: string
+        default: ""
+      pin_to_official_manifest:
+        description: "Pin kernel/modules/devicetrees commits to official LOS build-manifest.xml (strongly recommended to match ABI)"
+        required: true
+        type: boolean
+        default: true
+      strict_abi_gate:
+        description: "Fail build if offline ABI gate against official LOS vendor_boot .ko modules detects any CRC mismatch or missing symbol"
+        required: true
+        type: boolean
+        default: true
+      enable_selinux_permissive_lock:
+        description: "Optional: block runtime switch back to SELinux enforcing (reduces security; default off)"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oneplus13-los-sukisu-susfs-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
+    env:
+      # OnePlus 13 / LineageOS source selection
+      DEVICE_CODENAME: dodge
+      LOS_VERSION: "24.0"
+      KERNEL_BRANCH: lineage-24.0
+      KERNEL_REPO: https://github.com/LineageOS/android_kernel_oneplus_sm8750.git
+      MODULES_REPO: https://github.com/LineageOS/android_kernel_oneplus_sm8750-modules.git
+      DEVICETREE_REPO: https://github.com/LineageOS/android_kernel_oneplus_sm8750-devicetrees.git
+
+      # SukiSU + SUSFS selection
+      SUSFS_BRANCH: gki-android15-6.6
+      SUKISU_BRANCH: builtin-new
+      SUKISU_REPO: https://github.com/SukiSU-Ultra/SukiSU-Ultra.git
+
+      # Default Clang pin from LOS SM8750 lineage-24.0 build.config.constants
+      CLANG_VERSION: r510928
+      CLANG_ARCHIVE_COMMIT: 40d5fd67f090007619745ee837c3b9b8e88f2897
+
+      # Boot & AVB tools
+      AVB_REPO: https://github.com/LineageOS/android_external_avb.git
+      AVB_BRANCH: lineage-24.0
+      MKBOOTIMG_REPO: https://github.com/LineageOS/android_system_tools_mkbootimg.git
+      MKBOOTIMG_BRANCH: lineage-23.0
+
+    steps:
+      # ============================================================
+      # 1. Free disk space, setup swap, checkout and install deps
+      # ============================================================
+      - name: Free disk space and add swap
+        run: |
+          set -euxo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a || true
+          sudo fallocate -l 12G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          df -h
+          free -h
+
+      - name: Checkout build configuration
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison flex \
+            build-essential \
+            cpio rsync kmod openssl \
+            curl git git-lfs \
+            xz-utils gzip \
+            python3 \
+            libssl-dev libelf-dev libdw-dev \
+            libncurses-dev libxml2 \
+            dwarves pahole \
+            lz4 zstd \
+            binutils \
+            device-tree-compiler
+          git lfs install
+
+      # ============================================================
+      # 2. Fetch official LineageOS boot.img, vendor_boot.img & manifest
+      # ============================================================
+      - name: Fetch official LineageOS dodge boot artifacts and tools
+        env:
+          LOS_BUILD_DATE: ${{ inputs.los_build_date }}
+        run: |
+          set -euxo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/stock"
+
+          git clone --depth=1 --single-branch -b "$MKBOOTIMG_BRANCH" \
+            "$MKBOOTIMG_REPO" "$GITHUB_WORKSPACE/mkbootimg-tools"
+          git clone --depth=1 --single-branch -b "$AVB_BRANCH" \
+            "$AVB_REPO" "$GITHUB_WORKSPACE/external-avb"
+
+          curl -fL --retry 5 --retry-delay 5 \
+            "https://download.lineageos.org/api/v2/devices/${DEVICE_CODENAME}/builds" \
+            -o "$GITHUB_WORKSPACE/stock/builds.json"
+
+          python3 - "$GITHUB_WORKSPACE/stock/builds.json" "$LOS_VERSION" "$LOS_BUILD_DATE" "$GITHUB_WORKSPACE/stock/urls.env" <<'PY'
+          import json
+          import sys
+
+          builds_path, target_ver, target_date, out_env = sys.argv[1:5]
+          builds = json.load(open(builds_path, "r", encoding="utf-8"))
+          candidates = [b for b in builds if str(b.get("version", "")) == target_ver]
+          if not candidates:
+              raise SystemExit(f"FATAL: no LineageOS {target_ver} builds found in API")
+
+          if target_date:
+              matched = [b for b in candidates if b.get("date") == target_date]
+              if not matched:
+                  avail = [b.get("date") for b in candidates]
+                  raise SystemExit(f"FATAL: build date {target_date} not found; available: {avail}")
+              build = matched[0]
+          else:
+              candidates.sort(key=lambda b: b.get("datetime", 0), reverse=True)
+              build = candidates[0]
+
+          files = {f["filename"]: f for f in build.get("files", [])}
+          for req in ("boot.img", "vendor_boot.img", "build-manifest.xml"):
+              if req not in files:
+                  raise SystemExit(f"FATAL: official build {build.get('date')} missing {req}")
+
+          with open(out_env, "w", encoding="utf-8") as fh:
+              fh.write(f"STOCK_LOS_DATE={build.get('date', '')}\n")
+              fh.write(f"STOCK_LOS_VERSION={build.get('version', '')}\n")
+              fh.write(f"STOCK_BOOT_URL={files['boot.img']['url']}\n")
+              fh.write(f"STOCK_BOOT_SHA256={files['boot.img']['sha256']}\n")
+              fh.write(f"STOCK_VBOOT_URL={files['vendor_boot.img']['url']}\n")
+              fh.write(f"STOCK_VBOOT_SHA256={files['vendor_boot.img']['sha256']}\n")
+              fh.write(f"STOCK_MANIFEST_URL={files['build-manifest.xml']['url']}\n")
+              fh.write(f"STOCK_MANIFEST_SHA256={files['build-manifest.xml']['sha256']}\n")
+
+          print(f"Selected official LineageOS {build.get('version')} build: {build.get('date')}")
+          PY
+
+          set -a
+          source "$GITHUB_WORKSPACE/stock/urls.env"
+          set +a
+          cat "$GITHUB_WORKSPACE/stock/urls.env" >> "$GITHUB_ENV"
+
+          download_and_verify() {
+            local url="$1" sha="$2" dst="$3"
+            curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o "$dst" "$url"
+            echo "${sha}  ${dst}" | sha256sum -c -
+          }
+
+          download_and_verify "$STOCK_BOOT_URL" "$STOCK_BOOT_SHA256" "$GITHUB_WORKSPACE/stock/boot.img"
+          download_and_verify "$STOCK_VBOOT_URL" "$STOCK_VBOOT_SHA256" "$GITHUB_WORKSPACE/stock/vendor_boot.img"
+          download_and_verify "$STOCK_MANIFEST_URL" "$STOCK_MANIFEST_SHA256" "$GITHUB_WORKSPACE/stock/build-manifest.xml"
+
+      # ============================================================
+      # 3. Inspect official LOS boot.img, vendor_boot.img & manifest
+      # ============================================================
+      - name: Extract official LOS boot metadata, kernel format & Stage-1 modules
+        run: |
+          set -euxo pipefail
+          UNPACK_BOOTIMG="$GITHUB_WORKSPACE/mkbootimg-tools/unpack_bootimg.py"
+          AVBTOOL="$GITHUB_WORKSPACE/external-avb/avbtool.py"
+
+          # 3.1 Unpack official boot.img & record header + AVB metadata
+          mkdir -p "$GITHUB_WORKSPACE/stock/boot_unpacked"
+          python3 "$UNPACK_BOOTIMG" \
+            --boot_img "$GITHUB_WORKSPACE/stock/boot.img" \
+            --out "$GITHUB_WORKSPACE/stock/boot_unpacked" \
+            --format info | tee "$GITHUB_WORKSPACE/STOCK-BOOT-IMG-INFO.txt"
+
+          python3 "$AVBTOOL" info_image \
+            --image "$GITHUB_WORKSPACE/stock/boot.img" \
+            | tee "$GITHUB_WORKSPACE/STOCK-AVB-BOOT-INFO.txt"
+
+          # 3.2 Detect kernel compression, decompress to raw ARM64 Image, extract banner & release
+          python3 - \
+            "$GITHUB_WORKSPACE/stock/boot_unpacked/kernel" \
+            "$GITHUB_WORKSPACE/stock/stock_kernel.bin" \
+            "$GITHUB_WORKSPACE/STOCK-BOOT-IMG-INFO.txt" \
+            "$GITHUB_WORKSPACE/STOCK-AVB-BOOT-INFO.txt" \
+            "$GITHUB_WORKSPACE/stock/boot.img" \
+            "$GITHUB_WORKSPACE/stock/build-manifest.xml" \
+            "$GITHUB_WORKSPACE/stock/extracted.env" <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+
+          (
+              kern_in,
+              kern_raw,
+              boot_info_path,
+              avb_info_path,
+              boot_img_path,
+              manifest_path,
+              out_env,
+          ) = sys.argv[1:8]
+
+          head = open(kern_in, "rb").read(64)
+          if head[:2] == b"\x1f\x8b":
+              comp = "gzip"
+              with open(kern_raw, "wb") as out_f:
+                  subprocess.run(["gzip", "-dc", kern_in], stdout=out_f, check=True)
+          elif head[:4] == b"\x02\x21\x4c\x18":
+              comp = "lz4_legacy"
+              with open(kern_raw, "wb") as out_f:
+                  subprocess.run(["lz4", "-d", "-c", kern_in], stdout=out_f, check=True)
+          elif head[:4] == b"\x04\x22\x4d\x18":
+              comp = "lz4_frame"
+              with open(kern_raw, "wb") as out_f:
+                  subprocess.run(["lz4", "-d", "-c", kern_in], stdout=out_f, check=True)
+          else:
+              comp = "raw"
+              with open(kern_in, "rb") as src_f, open(kern_raw, "wb") as out_f:
+                  out_f.write(src_f.read())
+
+          raw_data = open(kern_raw, "rb").read()
+          m = re.search(rb"Linux version (6\.6\.[^\s]+)\s+\(([^)]+)\)\s+([^\x00\n]{1,200})", raw_data)
+          if not m:
+              raise SystemExit("FATAL: could not find Linux 6.6 version banner inside official LOS boot.img")
+
+          release = m.group(1).decode("ascii", "replace")
+          builder = m.group(2).decode("ascii", "replace")
+          compiler = m.group(3).decode("ascii", "replace")
+
+          boot_info = open(boot_info_path, "r", encoding="utf-8", errors="replace").read()
+          avb_info = open(avb_info_path, "r", encoding="utf-8", errors="replace").read()
+
+          def find_re(pattern, text, default=""):
+              hit = re.search(pattern, text, re.MULTILINE)
+              return hit.group(1).strip() if hit else default
+
+          header_ver = find_re(r"^boot image header version:\s*(.+)$", boot_info, "4")
+          page_size = find_re(r"^page size:\s*(\d+)$", boot_info, "4096")
+          os_ver = find_re(r"^os version:\s*(.+)$", boot_info, "")
+          os_patch = find_re(r"^os patch level:\s*(.+)$", boot_info, "")
+          cmdline = find_re(r"^command line args:\s*(.*)$", boot_info, "")
+          ramdisk_size = find_re(r"^ramdisk size:\s*(\d+)$", boot_info, "0")
+
+          part_size = find_re(r"^Image size:\s*(\d+)\s*bytes$", avb_info, str(os.path.getsize(boot_img_path)))
+          avb_alg = find_re(r"^Algorithm:\s*(.+)$", avb_info, "SHA256_RSA4096")
+          if avb_alg == "NONE":
+              avb_alg = "SHA256_RSA4096"
+          avb_rb = find_re(r"^Rollback Index:\s*(\d+)$", avb_info, "0")
+          avb_part = find_re(r"^\s*Partition Name:\s*(.+)$", avb_info, "boot")
+
+          # Extract exact source revisions from official build-manifest.xml
+          tree = ET.parse(manifest_path)
+          root = tree.getroot()
+          revs = {}
+          for proj in root.findall("project"):
+              name = proj.attrib.get("name", "")
+              rev = proj.attrib.get("revision", "")
+              if name.endswith("android_kernel_oneplus_sm8750"):
+                  revs["PINNED_KERNEL_REV"] = rev
+              elif name.endswith("android_kernel_oneplus_sm8750-modules"):
+                  revs["PINNED_MODULES_REV"] = rev
+              elif name.endswith("android_kernel_oneplus_sm8750-devicetrees"):
+                  revs["PINNED_DEVICETREE_REV"] = rev
+
+          def sh_quote(val):
+              return "'" + str(val).replace("'", "'\"'\"'") + "'"
+
+          kv = {
+              "STOCK_KERNEL_COMPRESSION": comp,
+              "STOCK_KERNEL_RELEASE": release,
+              "STOCK_KERNEL_BUILDER": builder,
+              "STOCK_KERNEL_COMPILER": compiler,
+              "BOOT_HEADER_VERSION": header_ver,
+              "BOOT_PAGE_SIZE": page_size,
+              "BOOT_OS_VERSION": os_ver,
+              "BOOT_OS_PATCH_LEVEL": os_patch,
+              "BOOT_CMDLINE": cmdline,
+              "BOOT_RAMDISK_SIZE": ramdisk_size,
+              "BOOT_PARTITION_SIZE": part_size,
+              "BOOT_AVB_ALGORITHM": avb_alg,
+              "BOOT_AVB_ROLLBACK_INDEX": avb_rb,
+              "BOOT_AVB_PARTITION_NAME": avb_part,
+              "PINNED_KERNEL_REV": revs.get("PINNED_KERNEL_REV", ""),
+              "PINNED_MODULES_REV": revs.get("PINNED_MODULES_REV", ""),
+              "PINNED_DEVICETREE_REV": revs.get("PINNED_DEVICETREE_REV", ""),
+          }
+
+          with open(out_env, "w", encoding="utf-8") as fh:
+              for k, v in kv.items():
+                  fh.write(f"{k}={sh_quote(v)}\n")
+                  print(f"{k}={v}")
+          PY
+
+          set -a
+          source "$GITHUB_WORKSPACE/stock/extracted.env"
+          set +a
+          python3 - "$GITHUB_WORKSPACE/stock/extracted.env" "$GITHUB_ENV" <<'PY'
+          import shlex
+          import sys
+
+          src, dst = sys.argv[1], sys.argv[2]
+          with open(dst, "a", encoding="utf-8") as out:
+              for line in open(src, "r", encoding="utf-8"):
+                  line = line.strip()
+                  if not line or "=" not in line:
+                      continue
+                  k, v = line.split("=", 1)
+                  val = shlex.split(v)[0] if v else ""
+                  out.write(f"{k}<<__EOF__\n{val}\n__EOF__\n")
+          PY
+
+          # 3.3 Extract all Stage-1 .ko modules from official LOS vendor_boot.img
+          mkdir -p "$GITHUB_WORKSPACE/stock/vendor_boot_unpacked" "$GITHUB_WORKSPACE/stock/vendor_mods/vendor_boot_ramdisk"
+          python3 "$UNPACK_BOOTIMG" \
+            --boot_img "$GITHUB_WORKSPACE/stock/vendor_boot.img" \
+            --out "$GITHUB_WORKSPACE/stock/vendor_boot_unpacked" \
+            --format info | tee "$GITHUB_WORKSPACE/STOCK-VENDOR-BOOT-INFO.txt"
+
+          for rd in "$GITHUB_WORKSPACE/stock/vendor_boot_unpacked"/vendor_ramdisk*; do
+            [ -f "$rd" ] || continue
+            tmp_dir="$(mktemp -d)"
+            magic="$(od -An -tx1 -N4 "$rd" | tr -d ' \n')"
+            case "$magic" in
+              1f8b*)
+                gzip -dc "$rd" | (cd "$tmp_dir" && cpio -idm --quiet 2>/dev/null || true)
+                ;;
+              02214c18|04224d18)
+                lz4 -d -c "$rd" | (cd "$tmp_dir" && cpio -idm --quiet 2>/dev/null || true)
+                ;;
+              *)
+                (cd "$tmp_dir" && cpio -idm --quiet < "$rd" 2>/dev/null || true)
+                ;;
+            esac
+            find "$tmp_dir" -name '*.ko' -exec cp -f {} "$GITHUB_WORKSPACE/stock/vendor_mods/vendor_boot_ramdisk/" \;
+            rm -rf "$tmp_dir"
+          done
+
+          KO_COUNT="$(find "$GITHUB_WORKSPACE/stock/vendor_mods/vendor_boot_ramdisk" -name '*.ko' | wc -l)"
+          echo "Extracted ${KO_COUNT} Stage-1 .ko modules from official LOS vendor_boot.img"
+          test "$KO_COUNT" -gt 0
+
+      # ============================================================
+      # 4. Fetch Android Clang r510928 (cached + sparse git clone)
+      # ============================================================
+      - name: Cache Android Clang r510928
+        id: cache-clang
+        uses: actions/cache@v4
+        with:
+          path: ~/llvm
+          key: clang-${{ env.CLANG_VERSION }}-${{ env.CLANG_ARCHIVE_COMMIT }}
+
+      - name: Fetch Android Clang r510928
+        run: |
+          set -euxo pipefail
+          if [ "${{ steps.cache-clang.outputs.cache-hit }}" != "true" ] || [ ! -x "$HOME/llvm/bin/clang" ]; then
+            rm -rf "$HOME/llvm" "$HOME/llvm-repo"
+            mkdir -p "$HOME/llvm-repo"
+
+            git -C "$HOME/llvm-repo" init
+            git -C "$HOME/llvm-repo" remote add origin \
+              https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+            git -C "$HOME/llvm-repo" sparse-checkout init --cone
+            git -C "$HOME/llvm-repo" sparse-checkout set "clang-${CLANG_VERSION}"
+
+            FETCH_OK=0
+            for attempt in 1 2 3; do
+              if git -C "$HOME/llvm-repo" fetch --depth=1 --no-tags --filter=blob:none \
+                origin "$CLANG_ARCHIVE_COMMIT"; then
+                FETCH_OK=1
+                break
+              fi
+              echo "Clang fetch attempt ${attempt} failed, retrying in 10s..." >&2
+              sleep 10
+            done
+            if [ "$FETCH_OK" -ne 1 ]; then
+              echo "FATAL: failed to fetch clang-${CLANG_VERSION} from AOSP git" >&2
+              exit 1
+            fi
+
+            git -C "$HOME/llvm-repo" checkout FETCH_HEAD
+            mv "$HOME/llvm-repo/clang-${CLANG_VERSION}" "$HOME/llvm"
+            rm -rf "$HOME/llvm-repo"
+          fi
+
+          echo "$HOME/llvm/bin" >> "$GITHUB_PATH"
+          echo "Official LOS kernel compiler banner: ${STOCK_KERNEL_COMPILER}"
+          "$HOME/llvm/bin/clang" --version
+          "$HOME/llvm/bin/ld.lld" --version
+          ldd "$HOME/llvm/bin/ld.lld" | tee /tmp/ld-lld-deps.txt
+          if grep -q 'not found' /tmp/ld-lld-deps.txt; then
+            echo "FATAL: ld.lld has unresolved shared-library dependencies" >&2
+            exit 1
+          fi
+
+      # ============================================================
+      # 5. Fetch the LOS kernel, external modules and device trees
+      # ============================================================
+      - name: Fetch LineageOS SM8750 sources
+        env:
+          PIN_MANIFEST: ${{ inputs.pin_to_official_manifest }}
+        run: |
+          set -euxo pipefail
+          mkdir -p ws
+
+          clone_repo() {
+            local repo_url="$1" branch="$2" pinned_rev="$3" dst="$4"
+            if [ "$PIN_MANIFEST" = "true" ] && [ -n "$pinned_rev" ]; then
+              echo "Fetching pinned commit ${pinned_rev} from ${repo_url}"
+              mkdir -p "$dst"
+              git -C "$dst" init
+              git -C "$dst" remote add origin "$repo_url"
+              if git -C "$dst" fetch --depth=1 origin "$pinned_rev"; then
+                git -C "$dst" checkout FETCH_HEAD
+                return 0
+              fi
+              echo "WARN: pinned commit ${pinned_rev} not directly fetchable; falling back to branch ${branch}" >&2
+              rm -rf "$dst"
+            fi
+            git clone --depth=1 --single-branch -b "$branch" "$repo_url" "$dst"
+          }
+
+          clone_repo "$KERNEL_REPO" "$KERNEL_BRANCH" "$PINNED_KERNEL_REV" ws/common
+          clone_repo "$MODULES_REPO" "$KERNEL_BRANCH" "$PINNED_MODULES_REV" ws/sm8750-modules
+          clone_repo "$DEVICETREE_REPO" "$KERNEL_BRANCH" "$PINNED_DEVICETREE_REV" ws/sm8750-devicetrees
+
+          echo "=== Source commits ==="
+          for repo in common sm8750-modules sm8750-devicetrees; do
+            echo "--- $repo ---"
+            git -C "ws/$repo" rev-parse HEAD
+            git -C "ws/$repo" log -1 --format='%ci %s'
+          done
+
+          echo "=== Kernel version ==="
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' ws/common/Makefile
+
+          echo "=== LOS kernel toolchain pin ==="
+          grep -n 'CLANG_VERSION' ws/common/build.config.constants
+          test "$(grep -E '^CLANG_VERSION=' ws/common/build.config.constants | cut -d= -f2)" = "$CLANG_VERSION"
+
+          # Extract exact .config from official LOS stock_kernel.bin using kernel tree's extract-ikconfig
+          ws/common/scripts/extract-ikconfig "$GITHUB_WORKSPACE/stock/stock_kernel.bin" \
+            > "$GITHUB_WORKSPACE/stock/stock-los.config"
+          CFG_COUNT="$(grep -c '^CONFIG_' "$GITHUB_WORKSPACE/stock/stock-los.config")"
+          echo "Extracted ${CFG_COUNT} CONFIG entries from official LOS boot.img"
+          test "$CFG_COUNT" -gt 1000
+
+          # Recreate vendor DT symlink to sibling sm8750-devicetrees repo
+          DT_LINK="ws/common/arch/arm64/boot/dts/vendor"
+          if [ -L "$DT_LINK" ]; then
+            rm "$DT_LINK"
+          elif [ -e "$DT_LINK" ]; then
+            echo "FATAL: $DT_LINK exists but is not a symlink" >&2
+            exit 1
+          fi
+          ln -s ../../../../../sm8750-devicetrees "$DT_LINK"
+          test -e "$DT_LINK"
+          readlink -f "$DT_LINK"
+
+      # ============================================================
+      # 6. Integrate SUSFS for Android 15 / Linux 6.6
+      # ============================================================
+      - name: Integrate SUSFS
+        working-directory: ${{ github.workspace }}/ws/common
+        run: |
+          set -euxo pipefail
+
+          git clone --depth=1 --single-branch -b "$SUSFS_BRANCH" \
+            https://gitlab.com/simonpunk/susfs4ksu.git ../susfs
+
+          echo "=== SUSFS version and commit ==="
+          grep -m1 'SUSFS_VERSION' ../susfs/kernel_patches/include/linux/susfs.h
+          git -C ../susfs rev-parse HEAD
+
+          cp ../susfs/kernel_patches/fs/susfs.c fs/
+          cp ../susfs/kernel_patches/include/linux/susfs.h include/linux/
+          cp ../susfs/kernel_patches/include/linux/susfs_def.h include/linux/
+          test -s fs/susfs.c
+          test -s include/linux/susfs.h
+          test -s include/linux/susfs_def.h
+
+          patch --batch -p1 --forward \
+            < ../susfs/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch
+
+          if find . -name '*.rej' -print -quit | grep -q .; then
+            echo "FATAL: SUSFS patch produced rejected hunks" >&2
+            find . -name '*.rej' -exec sh -c 'echo "--- $1"; cat "$1"' _ {} \;
+            exit 1
+          fi
+
+          grep -q 'obj-$(CONFIG_KSU_SUSFS) += susfs.o' fs/Makefile
+          grep -q 'susfs_is_avc_log_spoofing_enabled' security/selinux/avc.c
+          grep -q 'susfs_ksu_sid' security/selinux/avc.c
+          grep -q 'susfs_priv_app_sid' security/selinux/avc.c
+          grep -q 'susfs_set_avc_log_spoofing' fs/susfs.c
+          echo "SUSFS source integration passed"
+
+      # ============================================================
+      # 7. Integrate SukiSU Ultra builtin-new
+      # ============================================================
+      - name: Integrate SukiSU Ultra builtin-new
+        working-directory: ${{ github.workspace }}/ws/common
+        run: |
+          set -euxo pipefail
+
+          git ls-remote --exit-code --heads "$SUKISU_REPO" "refs/heads/$SUKISU_BRANCH"
+          test ! -e KernelSU
+          git clone --depth=1 --single-branch -b "$SUKISU_BRANCH" \
+            "$SUKISU_REPO" KernelSU
+
+          ACTUAL_BRANCH=$(git -C KernelSU branch --show-current)
+          ACTUAL_COMMIT=$(git -C KernelSU rev-parse HEAD)
+          echo "SukiSU branch: $ACTUAL_BRANCH"
+          echo "SukiSU commit: $ACTUAL_COMMIT"
+          test "$ACTUAL_BRANCH" = "$SUKISU_BRANCH"
+
+          grep -q '^config KSU_SUSFS$' KernelSU/kernel/Kconfig
+          grep -q '^config KSU_SUSFS_INLINE_HOOK$' KernelSU/kernel/Kconfig
+
+          test -d drivers
+          test -f drivers/Makefile
+          test -f drivers/Kconfig
+          test ! -e drivers/kernelsu
+          test ! -L drivers/kernelsu
+          ln -s ../KernelSU/kernel drivers/kernelsu
+
+          if ! grep -Fq 'obj-$(CONFIG_KSU) += kernelsu/' drivers/Makefile; then
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          fi
+
+          if ! grep -Fq 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path('drivers/Kconfig')
+          data = p.read_text()
+          pos = data.rfind('endmenu')
+          if pos < 0:
+              raise SystemExit('FATAL: drivers/Kconfig endmenu missing')
+          entry = 'source "drivers/kernelsu/Kconfig"\n\n'
+          p.write_text(data[:pos] + entry + data[pos:])
+          PY
+          fi
+
+          test -f drivers/kernelsu/Kconfig
+          test -f drivers/kernelsu/Makefile
+          test -f drivers/kernelsu/ksu.c
+          grep -F 'obj-$(CONFIG_KSU) += kernelsu/' drivers/Makefile
+          grep -F 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          echo "SukiSU integration passed"
+
+      # ============================================================
+      # 8. Verify SukiSU SELinux and SUSFS AVC integration
+      # ============================================================
+      - name: Verify SukiSU SELinux implementation
+        working-directory: ${{ github.workspace }}/ws/common
+        run: |
+          set -euxo pipefail
+          FILE=KernelSU/kernel/selinux/rules.c
+          test -s "$FILE"
+          grep -n 'pol->latest_granting = old_pol->latest_granting + 1' "$FILE"
+          grep -n 'susfs_set_batch_sid' "$FILE"
+          if grep -n 'seqno0' "$FILE"; then
+            echo "FATAL: stale seqno0 reference" >&2
+            exit 1
+          fi
+
+      - name: Verify native SUSFS AVC spoofing
+        working-directory: ${{ github.workspace }}/ws/common
+        run: |
+          set -euxo pipefail
+          test -s security/selinux/avc.c
+          test -s fs/susfs.c
+          test -s include/linux/susfs.h
+          test -s KernelSU/kernel/selinux/rules.c
+          grep -q 'susfs_is_avc_log_spoofing_enabled' security/selinux/avc.c
+          grep -q 'susfs_ksu_sid' security/selinux/avc.c
+          grep -q 'susfs_priv_app_sid' security/selinux/avc.c
+          grep -q 'DEFINE_STATIC_KEY_FALSE(susfs_is_avc_log_spoofing_enabled)' fs/susfs.c
+          grep -q 'susfs_set_avc_log_spoofing' fs/susfs.c
+          grep -q 'susfs_set_avc_log_spoofing' include/linux/susfs.h
+          grep -q 'susfs_set_batch_sid' KernelSU/kernel/selinux/rules.c
+          grep -R -q 'susfs_set_avc_log_spoofing' KernelSU/kernel
+          echo "Native AVC source integration verified"
+
+      # ============================================================
+      # 9. Optional SELinux permissive lock
+      # ============================================================
+      - name: Optional SELinux permissive lock
+        if: ${{ inputs.enable_selinux_permissive_lock }}
+        working-directory: ${{ github.workspace }}/ws/common
+        run: |
+          set -euxo pipefail
+          FILE=security/selinux/selinuxfs.c
+          test -s "$FILE"
+          test "$(grep -c 'new_value = !!scan_value;' "$FILE")" = "1"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('security/selinux/selinuxfs.c')
+          s = p.read_text()
+          anchor = '\tnew_value = !!scan_value;\n'
+          if s.count(anchor) != 1:
+              raise SystemExit(f'FATAL: anchor count = {s.count(anchor)}')
+          if 'runtime switch to enforcing blocked' not in s:
+              inject = anchor + (
+                  '\n\t/* Local option: block runtime switch to enforcing. */\n'
+                  '\tif (new_value) {\n'
+                  '\t\tpr_info("SELinux: runtime switch to enforcing blocked\\n");\n'
+                  '\t\tlength = count;\n'
+                  '\t\tgoto out;\n'
+                  '\t}\n'
+              )
+              s = s.replace(anchor, inject, 1)
+          p.write_text(s)
+          PY
+          grep -q 'runtime switch to enforcing blocked' "$FILE"
+
+      # ============================================================
+      # 10. Lock kernel release string & configure directly from official LOS .config
+      # ============================================================
+      - name: Configure kernel from official LOS boot.img ikconfig
+        working-directory: ${{ github.workspace }}/ws/common
+        run: |
+          set -euxo pipefail
+          export PATH="$HOME/llvm/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+          export CC=clang
+          export LD=ld.lld
+
+          # 10.1 Lock scripts/setlocalversion to match official LOS release string exactly
+          KVER="$(make -s kernelversion)"
+          python3 - "$KVER" "$STOCK_KERNEL_RELEASE" <<'PY'
+          from pathlib import Path
+          import sys
+
+          kver, stock_rel = sys.argv[1], sys.argv[2]
+          p = Path("scripts/setlocalversion")
+          orig = p.read_text(encoding="utf-8")
+          if "${KERNELVERSION}" in orig:
+              target = stock_rel
+          else:
+              if not stock_rel.startswith(kver):
+                  raise SystemExit(
+                      f"FATAL: stock release '{stock_rel}' does not match source kernelversion '{kver}'"
+                  )
+              target = stock_rel[len(kver):]
+
+          p.write_text(f"#!/bin/sh\necho \"{target}\"\n", encoding="utf-8")
+          p.chmod(0o755)
+          print(f"Locked scripts/setlocalversion output to: {target!r} (full: {stock_rel})")
+          PY
+
+          # 10.2 Start directly from official LOS boot.img extracted .config (zero baseline drift)
+          cp "$GITHUB_WORKSPACE/stock/stock-los.config" .config
+
+          # Strip any pre-existing KSU/KPM lines before applying SukiSU options
+          sed -i -E \
+            '/^(CONFIG_(KSU|KPM)(_[A-Z0-9_]+)?=|# CONFIG_(KSU|KPM)(_[A-Z0-9_]+)? is not set)/d' \
+            .config
+
+          # CRITICAL FOR STANDALONE IMAGE BUILDS:
+          # Disable CONFIG_TRIM_UNUSED_KSYMS so symbols required by official vendor_boot /
+          # vendor_dlkm / system_dlkm .ko modules are NOT stripped when building Image alone.
+          scripts/config --file .config \
+            --disable TRIM_UNUSED_KSYMS \
+            --set-str UNUSED_KSYMS_WHITELIST "" \
+            --disable LOCALVERSION_AUTO \
+            --disable WERROR
+
+          # Clear external key paths if official config referenced build-tree certs not present here
+          for key_opt in SYSTEM_TRUSTED_KEYS SYSTEM_REVOCATION_KEYS; do
+            val="$(scripts/config --file .config --state "$key_opt" 2>/dev/null || true)"
+            if [ -n "$val" ] && [ "$val" != "undef" ] && [ ! -f "$val" ]; then
+              echo "Clearing missing cert path ${key_opt}=${val}"
+              scripts/config --file .config --set-str "$key_opt" ""
+            fi
+          done
+
+          cat >> .config <<'CFG_KSU_EOF'
+          # SukiSU Ultra builtin-new
+          CONFIG_KSU=y
+          CONFIG_KSU_LSM_SECURITY_HOOKS=y
+          CONFIG_KSU_FEATURE_SULOG=y
+          CONFIG_KSU_FEATURE_ADBROOT=y
+          CONFIG_KSU_ENABLE_FULL_UID_CHECKS=y
+          # SUSFS
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_INLINE_HOOK=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+          # CONFIG_KPM is not set
+          CFG_KSU_EOF
+
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+
+          ACTUAL_RELEASE="$(make -s ARCH=arm64 LLVM=1 LLVM_IAS=1 kernelrelease)"
+          echo "Stock  kernelrelease: ${STOCK_KERNEL_RELEASE}"
+          echo "Actual kernelrelease: ${ACTUAL_RELEASE}"
+          test "$ACTUAL_RELEASE" = "$STOCK_KERNEL_RELEASE"
+
+          echo '=== Verify required SukiSU + SUSFS options survived olddefconfig ==='
+          for key in \
+            KSU KSU_LSM_SECURITY_HOOKS \
+            KSU_SUSFS KSU_SUSFS_INLINE_HOOK \
+            KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT \
+            KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SPOOF_UNAME \
+            KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP \
+            KSU_SUSFS_PRIORITY_UID_FILTER; do
+            if ! grep -qx "CONFIG_${key}=y" .config; then
+              echo "FATAL: CONFIG_${key} did not survive olddefconfig" >&2
+              grep -E "^CONFIG_${key}=|^# CONFIG_${key} is not set" .config || true
+              exit 1
+            fi
+          done
+
+          echo '=== Check for unintended =y downgrades vs official LOS config ==='
+          comm -23 \
+            <(grep '^CONFIG_.*=y$' "$GITHUB_WORKSPACE/stock/stock-los.config" | sort -u) \
+            <(grep '^CONFIG_.*=y$' .config | sort -u) \
+            | grep -Ev '^CONFIG_(TRIM_UNUSED_KSYMS|LOCALVERSION_AUTO|WERROR)=' \
+            | tee "$GITHUB_WORKSPACE/CONFIG-DOWNGRADES.txt" || true
+
+          # Fail fast if any critical ABI-defining option dropped vs official LOS
+          for abi_key in CFI_CLANG SHADOW_CALL_STACK KASAN_HW_TAGS DYNAMIC_SCS UNWIND_TABLES MODVERSIONS LTO_CLANG_THIN LTO_CLANG_FULL; do
+            if grep -qx "CONFIG_${abi_key}=y" "$GITHUB_WORKSPACE/stock/stock-los.config"; then
+              if ! grep -qx "CONFIG_${abi_key}=y" .config; then
+                echo "FATAL: ABI-critical CONFIG_${abi_key}=y dropped compared to official LOS!" >&2
+                exit 1
+              fi
+              echo "ABI-OK: CONFIG_${abi_key}=y preserved"
+            fi
+          done
+
+      # ============================================================
+      # 11. Build kernel Image + vmlinux.symvers
+      # ============================================================
+      - name: Build kernel Image
+        working-directory: ${{ github.workspace }}/ws/common
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/llvm/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+          export CC=clang
+          export LD=ld.lld
+          export AR=llvm-ar
+          export NM=llvm-nm
+          export OBJCOPY=llvm-objcopy
+          export OBJDUMP=llvm-objdump
+          export STRIP=llvm-strip
+          export READELF=llvm-readelf
+
+          JOBS=$(nproc)
+          echo "Build jobs: $JOBS"
+
+          make -j"$JOBS" ARCH=arm64 LLVM=1 LLVM_IAS=1 Image
+          if [ ! -s vmlinux.symvers ]; then
+            make -j"$JOBS" ARCH=arm64 LLVM=1 LLVM_IAS=1 vmlinux.symvers
+          fi
+
+          echo 'KERNEL_BUILD=SUCCESS' >> "$GITHUB_ENV"
+          test -s arch/arm64/boot/Image
+          test -s vmlinux
+          test -s vmlinux.symvers
+          ls -lh arch/arm64/boot/Image vmlinux.symvers
+
+      # ============================================================
+      # 12. Offline ABI Gate against official LOS vendor_boot modules
+      # ============================================================
+      - name: Run Offline ABI Gate against official LOS Stage-1 modules
+        working-directory: ${{ github.workspace }}/ws/common
+        env:
+          STRICT_ABI_GATE: ${{ inputs.strict_abi_gate }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/llvm/bin:$PATH"
+
+          python3 - \
+            "vmlinux.symvers" \
+            "$GITHUB_WORKSPACE/stock/vendor_mods/vendor_boot_ramdisk" \
+            "$GITHUB_WORKSPACE/ABI-GATE-REPORT.txt" \
+            "$STRICT_ABI_GATE" <<'PY'
+          import collections
+          import glob
+          import os
+          import struct
+          import subprocess
+          import sys
+
+          symv, mod_dir, report_path, strict_str = sys.argv[1:5]
+          strict = strict_str.lower() == "true"
+
+          kern = {}
+          for line in open(symv, errors="replace"):
+              parts = line.rstrip("\n").split("\t")
+              if len(parts) >= 2 and parts[1]:
+                  crc = parts[0].strip().lower()
+                  if crc.startswith("0x"):
+                      crc = crc[2:]
+                  kern[parts[1]] = crc.zfill(8)
+
+          ko_files = sorted(glob.glob(os.path.join(mod_dir, "**", "*.ko"), recursive=True))
+          if not ko_files:
+              raise SystemExit(f"FATAL: no .ko files found in {mod_dir}")
+
+          mod_exports = set()
+          for ko in ko_files:
+              out = subprocess.run(
+                  ["nm", "-g", "--defined-only", ko],
+                  capture_output=True,
+                  text=True,
+                  errors="replace",
+              ).stdout
+              for l in out.splitlines():
+                  p = l.split()
+                  if len(p) == 3:
+                      mod_exports.add(p[2])
+
+          def parse_versions(ko):
+              out = subprocess.run(
+                  ["readelf", "-x", "__versions", ko],
+                  capture_output=True,
+                  text=True,
+                  errors="replace",
+              ).stdout
+              blob = b""
+              for line in out.splitlines():
+                  if line.startswith("  0x"):
+                      hx = "".join(line.split()[1:5])
+                      if len(hx) == 32:
+                          try:
+                              blob += bytes.fromhex(hx)
+                          except ValueError:
+                              pass
+              ents = []
+              for off in range(0, len(blob), 64):
+                  ent = blob[off : off + 64]
+                  if len(ent) < 64:
+                      break
+                  crc = struct.unpack("<I", ent[:4])[0]
+                  name = ent[8:].split(b"\0")[0].decode("latin1", "replace")
+                  if name:
+                      ents.append((crc, name))
+              return ents
+
+          ok = bad = miss = 0
+          ko_layout_crcs = collections.Counter()
+          bad_syms = collections.Counter()
+          miss_syms = collections.Counter()
+          bad_mods = []
+
+          for ko in ko_files:
+              m_bad = m_miss = 0
+              for crc, name in parse_versions(ko):
+                  if name == "module_layout":
+                      ko_layout_crcs[f"0x{crc:08x}"] += 1
+                  expect = kern.get(name)
+                  if expect is None:
+                      if name in mod_exports:
+                          continue
+                      m_miss += 1
+                      miss_syms[name] += 1
+                  elif expect != f"{crc:08x}":
+                      m_bad += 1
+                      bad_syms[f"{name} (ko=0x{crc:08x} vs kern=0x{expect})"] += 1
+              if m_bad or m_miss:
+                  bad_mods.append((os.path.basename(ko), m_bad, m_miss))
+              else:
+                  ok += 1
+              bad += m_bad
+              miss += m_miss
+
+          kern_layout = f"0x{kern['module_layout']}" if "module_layout" in kern else "MISSING"
+
+          lines = [
+              f"Kernel exported symbols : {len(kern)}",
+              f"Stage-1 module exports  : {len(mod_exports)}",
+              f"Stage-1 modules checked : {len(ko_files)}",
+              f"Kernel module_layout    : {kern_layout}",
+              f"Modules module_layout   : {dict(ko_layout_crcs)}",
+              f"Clean modules           : {ok} / {len(ko_files)}",
+              f"CRC mismatches          : {bad}",
+              f"Missing symbols         : {miss}",
+          ]
+          if bad_mods:
+              lines.append("\nTop failing modules:")
+              for name, b, m in bad_mods[:20]:
+                  lines.append(f"  BAD {name:<44} crc_mismatch={b} missing={m}")
+          if bad_syms:
+              lines.append("\nTop CRC-mismatched symbols:")
+              for s, c in bad_syms.most_common(20):
+                  lines.append(f"  {s:<64} x{c}")
+          if miss_syms:
+              lines.append("\nTop missing symbols:")
+              for s, c in miss_syms.most_common(20):
+                  lines.append(f"  {s:<64} x{c}")
+
+          passed = (bad == 0 and miss == 0)
+          lines.append("")
+          lines.append("ABI GATE RESULT: " + ("PASS" if passed else "FAIL"))
+          report = "\n".join(lines) + "\n"
+          open(report_path, "w", encoding="utf-8").write(report)
+          print(report)
+
+          if not passed and strict:
+              raise SystemExit(1)
+          PY
+
+      # ============================================================
+      # 13. Verify built features and symbols
+      # ============================================================
+      - name: Verify kernel features
+        working-directory: ${{ github.workspace }}/ws/common
+        run: |
+          set -euxo pipefail
+          export PATH="$HOME/llvm/bin:$PATH"
+          export ARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+
+          IMG=arch/arm64/boot/Image
+          test -s "$IMG"
+          test -s vmlinux
+          test -s fs/susfs.o
+
+          echo '=== Kernel release ==='
+          make -s kernelrelease
+
+          echo '=== SukiSU objects ==='
+          find drivers/kernelsu -type f \
+            \( -name '*.o' -o -name 'built-in.a' \) -size +0c -print
+
+          echo '=== Compiled SUSFS AVC symbols ==='
+          llvm-nm -a vmlinux | grep -E \
+            'susfs_set_avc_log_spoofing|susfs_is_avc_log_spoofing_enabled|susfs_ksu_sid|susfs_priv_app_sid'
+
+          echo '=== Kernel image ==='
+          file "$IMG"
+          ls -lh "$IMG"
+          sha256sum "$IMG"
+
+      # ============================================================
+      # 14. Generate build provenance
+      # ============================================================
+      - name: Generate build information
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euxo pipefail
+          export PATH="$HOME/llvm/bin:$PATH"
+          export ARCH=arm64
+          export LLVM=1
+          {
+            echo 'Device: OnePlus 13 / dodge / SM8750'
+            echo "Official LineageOS baseline: lineage-${STOCK_LOS_VERSION} (${STOCK_LOS_DATE})"
+            echo "Official kernel compression: ${STOCK_KERNEL_COMPRESSION}"
+            echo "Official kernel release: ${STOCK_KERNEL_RELEASE}"
+            echo "Official kernel compiler: ${STOCK_KERNEL_COMPILER}"
+            echo "Built kernel release: $(make -s -C ws/common kernelrelease)"
+            echo "Kernel commit: $(git -C ws/common rev-parse HEAD)"
+            echo "Modules commit: $(git -C ws/sm8750-modules rev-parse HEAD)"
+            echo "DeviceTrees commit: $(git -C ws/sm8750-devicetrees rev-parse HEAD)"
+            echo "SukiSU branch: $SUKISU_BRANCH"
+            echo "SukiSU commit: $(git -C ws/common/KernelSU rev-parse HEAD)"
+            echo "SUSFS branch: $SUSFS_BRANCH"
+            echo "SUSFS commit: $(git -C ws/susfs rev-parse HEAD)"
+            grep -m1 'SUSFS_VERSION' ws/common/include/linux/susfs.h
+            echo "Clang: $CLANG_VERSION"
+            echo "Boot header version: $BOOT_HEADER_VERSION"
+            echo "Boot page size: $BOOT_PAGE_SIZE"
+            echo "Boot OS version: $BOOT_OS_VERSION"
+            echo "Boot OS patch level: $BOOT_OS_PATCH_LEVEL"
+            echo "Boot partition size: $BOOT_PARTITION_SIZE bytes"
+            echo "Boot AVB algorithm: $BOOT_AVB_ALGORITHM"
+            echo "Boot AVB rollback index: $BOOT_AVB_ROLLBACK_INDEX"
+            echo "SELinux permissive lock: ${{ inputs.enable_selinux_permissive_lock }}"
+            echo "Date UTC: $(date -u)"
+            echo
+            echo '=== ABI Gate Summary ==='
+            cat ABI-GATE-REPORT.txt
+            echo
+            echo '=== Image SHA256 ==='
+            sha256sum ws/common/arch/arm64/boot/Image
+          } > BUILD-INFO.txt
+          cat BUILD-INFO.txt
+
+      # ============================================================
+      # 15. Package boot.img matching official LOS header, compression & AVB
+      # ============================================================
+      - name: Package OnePlus 13 Android boot.img from official LOS parameters
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euxo pipefail
+
+          RAW_IMAGE="$GITHUB_WORKSPACE/ws/common/arch/arm64/boot/Image"
+          PACK_KERNEL="$GITHUB_WORKSPACE/kernel_payload"
+          test -s "$RAW_IMAGE"
+
+          # Match the exact kernel compression format detected inside official LOS boot.img
+          case "$STOCK_KERNEL_COMPRESSION" in
+            raw)
+              cp "$RAW_IMAGE" "$PACK_KERNEL"
+              ;;
+            gzip)
+              gzip -n -9 -c "$RAW_IMAGE" > "$PACK_KERNEL"
+              ;;
+            lz4_legacy)
+              lz4 -l -12 --favor-decSpeed -c "$RAW_IMAGE" > "$PACK_KERNEL"
+              ;;
+            lz4_frame)
+              lz4 -12 -c "$RAW_IMAGE" > "$PACK_KERNEL"
+              ;;
+            *)
+              echo "FATAL: unsupported compression format: $STOCK_KERNEL_COMPRESSION" >&2
+              exit 1
+              ;;
+          esac
+          ls -lh "$RAW_IMAGE" "$PACK_KERNEL"
+
+          MKBOOTIMG="$GITHUB_WORKSPACE/mkbootimg-tools/mkbootimg.py"
+          UNPACK_BOOTIMG="$GITHUB_WORKSPACE/mkbootimg-tools/unpack_bootimg.py"
+          AVBTOOL="$GITHUB_WORKSPACE/external-avb/avbtool.py"
+          AVB_KEY="$GITHUB_WORKSPACE/external-avb/test/data/testkey_rsa4096.pem"
+
+          MKBOOT_ARGS=(
+            --header_version "$BOOT_HEADER_VERSION"
+            --pagesize "$BOOT_PAGE_SIZE"
+            --kernel "$PACK_KERNEL"
+            --output "$GITHUB_WORKSPACE/boot.img"
+          )
+          if [ -n "$BOOT_OS_VERSION" ]; then
+            MKBOOT_ARGS+=(--os_version "$BOOT_OS_VERSION")
+          fi
+          if [ -n "$BOOT_OS_PATCH_LEVEL" ]; then
+            MKBOOT_ARGS+=(--os_patch_level "$BOOT_OS_PATCH_LEVEL")
+          fi
+          if [ -n "$BOOT_CMDLINE" ]; then
+            MKBOOT_ARGS+=(--cmdline "$BOOT_CMDLINE")
+          fi
+          if [ "${BOOT_RAMDISK_SIZE:-0}" -gt 0 ] && [ -s "$GITHUB_WORKSPACE/stock/boot_unpacked/ramdisk" ]; then
+            MKBOOT_ARGS+=(--ramdisk "$GITHUB_WORKSPACE/stock/boot_unpacked/ramdisk")
+          fi
+
+          python3 "$MKBOOTIMG" "${MKBOOT_ARGS[@]}"
+          test -s "$GITHUB_WORKSPACE/boot.img"
+
+          mkdir -p "$GITHUB_WORKSPACE/bootimg-check"
+          python3 "$UNPACK_BOOTIMG" \
+            --boot_img "$GITHUB_WORKSPACE/boot.img" \
+            --out "$GITHUB_WORKSPACE/bootimg-check" \
+            --format info | tee "$GITHUB_WORKSPACE/BOOT-IMG-INFO.txt"
+
+          cmp "$PACK_KERNEL" "$GITHUB_WORKSPACE/bootimg-check/kernel"
+
+          # Add AVB hash footer matching official LOS boot.img partition size, algorithm & rollback index
+          AVB_ARGS=(
+            add_hash_footer
+            --image "$GITHUB_WORKSPACE/boot.img"
+            --partition_size "$BOOT_PARTITION_SIZE"
+            --partition_name "$BOOT_AVB_PARTITION_NAME"
+            --algorithm "$BOOT_AVB_ALGORITHM"
+            --key "$AVB_KEY"
+            --rollback_index "$BOOT_AVB_ROLLBACK_INDEX"
+          )
+
+          # Preserve AVB properties from official LOS boot.img (if any)
+          while IFS= read -r prop_line; do
+            AVB_ARGS+=(--prop "$prop_line")
+          done < <(python3 - "$GITHUB_WORKSPACE/STOCK-AVB-BOOT-INFO.txt" <<'PY'
+          import re
+          import sys
+
+          text = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
+          for m in re.finditer(r"^\s*Prop:\s+([^\s]+)\s+->\s+'(.*)'\s*$", text, re.MULTILINE):
+              print(f"{m.group(1)}:{m.group(2)}")
+          PY
+          )
+
+          python3 "$AVBTOOL" "${AVB_ARGS[@]}"
+
+          python3 "$AVBTOOL" verify_image \
+            --image "$GITHUB_WORKSPACE/boot.img" \
+            --key "$AVB_KEY" | tee "$GITHUB_WORKSPACE/AVB-BOOT-INFO.txt"
+          python3 "$AVBTOOL" info_image \
+            --image "$GITHUB_WORKSPACE/boot.img" \
+            >> "$GITHUB_WORKSPACE/AVB-BOOT-INFO.txt"
+
+          FINAL_BOOT_BYTES=$(stat -c '%s' "$GITHUB_WORKSPACE/boot.img")
+          test "$FINAL_BOOT_BYTES" -eq "$BOOT_PARTITION_SIZE"
+
+          install -m 0644 "$RAW_IMAGE" "$GITHUB_WORKSPACE/Image"
+          install -m 0644 ws/common/.config "$GITHUB_WORKSPACE/dodge-los24.config"
+          install -m 0644 "$GITHUB_WORKSPACE/stock/stock-los.config" "$GITHUB_WORKSPACE/stock-los.config"
+
+          echo '=== Final AVB boot.img ==='
+          file "$GITHUB_WORKSPACE/boot.img"
+          ls -lh "$GITHUB_WORKSPACE/boot.img"
+          sha256sum "$GITHUB_WORKSPACE/boot.img"
+
+      # ============================================================
+      # 16. Upload boot.img and build diagnostics
+      # ============================================================
+      - name: Upload OnePlus 13 boot.img
+        uses: actions/upload-artifact@v4
+        with:
+          name: OnePlus13-dodge-LineageOS24-bootimg-AVB
+          path: boot.img
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload build metadata and diagnostics
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: OnePlus13-dodge-LineageOS24-build-info
+          path: |
+            BUILD-INFO.txt
+            ABI-GATE-REPORT.txt
+            CONFIG-DOWNGRADES.txt
+            STOCK-BOOT-IMG-INFO.txt
+            STOCK-AVB-BOOT-INFO.txt
+            STOCK-VENDOR-BOOT-INFO.txt
+            BOOT-IMG-INFO.txt
+            AVB-BOOT-INFO.txt
+            stock-los.config
+            dodge-los24.config
+            Image
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 14
